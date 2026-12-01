@@ -43,8 +43,20 @@ class AndroidTvSocketFactory(
     fun connect(host: String, port: Int, timeoutMs: Int = CONNECT_TIMEOUT_MS): SSLSocket {
         val factory = buildFactory()
         val socket = factory.createSocket() as SSLSocket
-        socket.connect(java.net.InetSocketAddress(host, port), timeoutMs)
-        socket.startHandshake()
+        try {
+            socket.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+            // connect()'s timeout covers TCP only. A TV that accepts the
+            // connection but never finishes TLS (seen while it is waking
+            // from standby) would otherwise block this thread forever and
+            // wedge the reconnect loop. Cleared afterwards: the pairing
+            // channel legitimately idles while the user reads the code.
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            socket.startHandshake()
+            socket.soTimeout = 0
+        } catch (e: Throwable) {
+            runCatching { socket.close() }
+            throw e
+        }
         verifyServerCert(socket, host)
         logI("ATV TLS connected to $host:$port")
         return socket
@@ -132,5 +144,6 @@ class AndroidTvSocketFactory(
     companion object {
         private val HEX = "0123456789abcdef".toCharArray()
         private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000
     }
 }

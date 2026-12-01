@@ -42,30 +42,23 @@ import io.github.ddagunts.screencast.androidtv.AndroidTvImePrompt
 import kotlinx.coroutines.delay
 
 // Phone-side keyboard buffer. The user types here; every change is fed
-// back to the session as the new full-buffer string. The session sends
-// one RemoteImeBatchEdit that span-replaces the entire previous TV
-// field content with the new buffer (start=0, end=prevTvText.length,
-// value=newText). The canonical androidtvremote2 `start=end=len-1`
-// shape is *not* used — the wild firmware reads it as a literal span
-// insert and progressive sends compound ("h" → "hhe" → "hhhele"). See
-// AndroidTvSession.sendImeText. Counters ride on every frame and are
-// echo-driven.
+// back to the session as the new full-buffer string, and the session
+// turns the difference into DEL key presses plus one inserted string
+// (an ImeBatchEdit inserts at the TV's cursor — it does not replace the
+// field). See AndroidTvSession.sendImeText. Counters come from the TV's
+// text-field pushes.
 //
 // Design notes:
 //   * Pre-populated from the TV's last-known field value so the user
 //     starts editing what's actually on the TV (search query, etc.).
 //   * 50 ms debounce: each new value cancels the previous send and
-//     starts a fresh delay, so a burst of fast typing collapses into
-//     one ImeBatchEdit per pause. Without this, multiple sends go out
-//     before the TV's first counter echo arrives — they'd all carry
-//     stale counters and the TV silently drops them. Matches what the
-//     canonical Python library effectively gets via its async send_text
-//     usage pattern.
+//     starts a fresh delay, so a burst of fast typing (or an IME
+//     rewriting a whole word) collapses into one diff per pause.
 //   * Explicit Backspace button as a fallback for IMEs that swallow the
 //     hardware/soft backspace at end-of-buffer (some carrier IMEs do).
-//     It shortens the local buffer, and the debounced text path then sends
-//     the shortened full buffer — same wire mechanism, so the diff base
-//     stays consistent. (sendImeBackspace itself is a no-op hook.)
+//     It shortens the local buffer, and the debounced text path then
+//     sends a DEL for it — same diff path, so the mirror of the TV's
+//     field stays consistent. (sendImeBackspace itself is a no-op hook.)
 //   * Enter button + IME_ACTION_DONE both send KEYCODE_ENTER (via the
 //     plain key-inject path) so search fields commit the query.
 //   * Close = dismiss locally. There's no protocol message to tell the

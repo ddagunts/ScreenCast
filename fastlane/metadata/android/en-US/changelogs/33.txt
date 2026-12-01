@@ -1,0 +1,4 @@
+• Fix: WebRTC casting crashed on start in 0.15.0
+• Fix: Android TV remote stuck on "Reconnecting" (Sony BRAVIA and others)
+• Fix: Android TV keyboard garbled or dropped typed text
+• Android TV: faster detection of dead connections and hung handshakes

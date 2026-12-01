@@ -4,6 +4,35 @@ All notable changes to ScreenCast are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1]
+
+### Fixed
+- WebRTC: casting crashed the app on start in 0.15.0. The updated WebRTC
+  library looks up Chromium's `org.jni_zero` helper classes from native
+  code, and R8 had renamed them; they are now kept.
+- Android TV remote stuck on "Reconnecting": the app sent RemoteSetActive
+  unprompted, which some TVs (Sony BRAVIA, Android TV 12) reject and then
+  drop the connection. The handshake is now TV-driven — we answer the TV's
+  RemoteConfigure and RemoteSetActive — and the session only reports
+  Active once it completes (10 s timeout).
+- Android TV keyboard: typing "Hello" produced "HelHe…"-style garbage, or
+  nothing at all. Each edit re-sent the whole buffer, but the TV inserts an
+  edit at its cursor; edits are now sent as DEL key presses plus the
+  inserted text. IME counters are taken from the TV's text-field status
+  (as the reference androidtvremote2 client does), so edits are no longer
+  silently dropped as stale.
+- Android TV: the TLS handshake now times out after 10 s instead of
+  blocking a reconnect attempt forever; a connection whose pings stop for
+  20 s is treated as dead and reconnected; leaving the remote screen
+  mid-connect no longer leaves a frozen "Reconnecting" state; a drop that
+  landed while a reconnect was finishing is no longer ignored.
+- Android TV: RemoteError messages are decoded correctly (code + the
+  rejected message) instead of logging blank.
+
+### Changed
+- Android TV keyboard frames are logged with their structure, counters and
+  cursor positions, with text replaced by its length.
+
 ## [0.15.0]
 
 ### Fixed
@@ -507,6 +536,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     pin store), mDNS discovery over UDP multicast, and the inbound
     Ktor HLS server (NSC does not govern `ServerSocket`s).
 
+[0.15.1]: https://github.com/ddagunts/ScreenCast/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/ddagunts/ScreenCast/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/ddagunts/ScreenCast/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/ddagunts/ScreenCast/compare/v0.13.1...v0.14.0

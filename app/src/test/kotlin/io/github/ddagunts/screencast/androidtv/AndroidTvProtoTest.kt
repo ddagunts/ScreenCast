@@ -109,6 +109,20 @@ class AndroidTvProtoTest {
         assertEquals(info, back.deviceInfo)
     }
 
+    @Test fun `RemoteError from a real TV decodes code and rejected message`() {
+        // Captured from a Sony BRAVIA rejecting an unsolicited SetActive:
+        // remote_error { value: 2, message { remote_set_active { active: 622 } } }
+        val wire = byteArrayOf(
+            0x1A, 0x09,
+            0x08, 0x02,
+            0x12, 0x05, 0x12, 0x03, 0x08, 0xEE.toByte(), 0x04,
+        )
+        val err = RemoteMessage.decode(wire) as RemoteMessage.Error
+        assertEquals(2, err.code)
+        assertEquals(RemoteMessage.SetActive(622), err.rejected)
+        assertArrayEquals(wire, err.encode())
+    }
+
     @Test fun `RemoteMessage decode of unrecognised submessage field yields Unknown`() {
         // Field 99 is not in our envelope — should round-trip as Unknown(99).
         // Tag (field<<3 | wire=2) = 794, which is a multi-byte varint.
@@ -253,8 +267,8 @@ class AndroidTvProtoTest {
         val msg = RemoteMessage.decode(outer)
         assertTrue(msg is RemoteMessage.ImeShowRequest)
         msg as RemoteMessage.ImeShowRequest
-        assertEquals(9, msg.textFieldStatus.counterField)
-        assertEquals("x", msg.textFieldStatus.value)
+        assertEquals(9, msg.textFieldStatus?.counterField)
+        assertEquals("x", msg.textFieldStatus?.value)
     }
 
     @Test fun `RemoteMessage ImeBatchEdit is at envelope field 21`() {

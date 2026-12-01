@@ -636,7 +636,9 @@ sealed class RemoteMessage {
     // synonym for "auto-open the bottom sheet" — many firmwares only send
     // this *or* ImeKeyInject, not both, so we react to either.
     data class ImeShowRequest(
-        val textFieldStatus: RemoteTextFieldStatus,
+        // Null when the TV omitted the field (canonical client checks
+        // HasField before trusting its counter).
+        val textFieldStatus: RemoteTextFieldStatus?,
     ) : RemoteMessage() {
         override fun encode(): ByteArray = error("ImeShowRequest is read-only")
     }
@@ -688,10 +690,18 @@ sealed class RemoteMessage {
         }
     }
 
-    data class Error(val message: String) : RemoteMessage() {
+    // RemoteError { bool/int value = 1; RemoteMessage message = 2; } — the
+    // TV echoes back the message it rejected. Observed: a Sony BRAVIA
+    // answering an unsolicited RemoteSetActive with value=2 and
+    // message={remote_set_active{active: 622}}, then closing the socket.
+    data class Error(val code: Int, val rejected: RemoteMessage?) : RemoteMessage() {
+        val description: String
+            get() = "code=$code, rejected=${rejected?.let { it::class.simpleName } ?: "?"}"
+
         override fun encode(): ByteArray {
             val inner = ByteArrayOutputStream().apply {
-                if (message.isNotEmpty()) writeStringField(1, message)
+                if (code != 0) writeVarintField(1, code.toLong())
+                rejected?.let { writeBytesField(2, it.encode()) }
             }.toByteArray()
             return wrap(FIELD_ERROR, inner)
         }
@@ -866,7 +876,7 @@ sealed class RemoteMessage {
         }
 
         private fun decodeImeShowRequest(b: ByteArray): ImeShowRequest {
-            var status = RemoteTextFieldStatus()
+            var status: RemoteTextFieldStatus? = null
             forEachField(b) { field, wire, src, off ->
                 when {
                     field == 2 && wire == 2 -> { val (bb, n) = readBytes(src, off); status = RemoteTextFieldStatus.decode(bb); n }
@@ -927,14 +937,20 @@ sealed class RemoteMessage {
         }
 
         private fun decodeError(b: ByteArray): Error {
-            var msg = ""
+            var code = 0
+            var rejected: RemoteMessage? = null
             forEachField(b) { field, wire, src, off ->
                 when {
-                    field == 1 && wire == 2 -> { val (s, n) = readString(src, off); msg = s; n }
+                    field == 1 && wire == 0 -> { val (v, n) = readVarint(src, off); code = v.toInt(); n }
+                    field == 2 && wire == 2 -> {
+                        val (inner, n) = readBytes(src, off)
+                        rejected = runCatching { decode(inner) }.getOrNull()
+                        n
+                    }
                     else -> skipField(src, off, wire)
                 }
             }
-            return Error(msg)
+            return Error(code, rejected)
         }
     }
 }

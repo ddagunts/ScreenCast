@@ -6,18 +6,20 @@ import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 sealed class AndroidTvState {
     data object Idle : AndroidTvState()
@@ -119,26 +121,28 @@ class AndroidTvSession(
     // thread via openImePrompt().
     @Volatile private var lastTvField: AndroidTvImePrompt? = null
 
-    // Counters carried on every outbound ImeBatchEdit. Per the canonical
-    // androidtvremote2 (Python) library, BOTH counters are echo-driven:
-    // they start at 0, are NEVER incremented by the sender, and are
-    // updated only when the TV pushes a remote_ime_batch_edit message
-    // back to us. We tried the opposite (bump locally) and the TV
-    // silently dropped every edit.
+    // Counters carried on every outbound ImeBatchEdit, taken from the TV
+    // exactly as the canonical androidtvremote2 client does:
+    //   * ImeKeyInject  → imeCounter = app_info.counter,
+    //                     fieldCounter = text_field_status.counter_field
+    //   * ImeShowRequest → fieldCounter = its counter_field (when present)
+    //   * ImeBatchEdit  → fallback only, for counters the key inject lacked
+    // An edit carrying stale counters is silently dropped by the TV. The
+    // previous version took them from ImeBatchEdit pushes alone and never
+    // let them go down, so after the first push nothing typed at all.
     @Volatile private var imeCounter: Int = 0
     @Volatile private var fieldCounter: Int = 0
+    @Volatile private var hasImeCounter = false
+    @Volatile private var hasFieldCounter = false
 
-    // Mirror of the TV's focused-field content as last pushed by us. Used
-    // as the `end` of the span the next ImeBatchEdit overwrites — we
-    // send `start=0, end=prevTvText.length, value=newText` so the entire
-    // previous content is replaced. Tracking this locally is required
-    // because the canonical Python `start=end=len-1` shape is interpreted
-    // by the wild firmware as a *literal* span insert at position len-1,
-    // not as a full-field replacement, so each progressive keystroke
-    // compounds ("h" → "hhe" → "hhhele"). Initialized from the TV's
-    // last-known field value when the user opens the IME sheet and
-    // updated after every successful send.
+    // What we believe the TV's focused field contains, with the TV's cursor
+    // at its end. Seeded from the TV's last-known field when the sheet
+    // opens and updated after every send; sendImeText diffs against it.
     @Volatile private var prevTvText: String = ""
+
+    // Serializes sendImeText: each send reads and then advances prevTvText,
+    // and the UI launches one coroutine per (debounced) edit.
+    private val imeLock = Mutex()
 
     // Connect runs the blocking TLS handshake + the polo handshake messages,
     // so we always switch to Dispatchers.IO. Without this, callers on the
@@ -161,17 +165,36 @@ class AndroidTvSession(
             manuallyClosed = false
             consecutiveFailures = 0
             try {
-                attemptConnect(attempt = 0)
+                try {
+                    attemptConnect(attempt = 0)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // Initial connect failed (TLS / handshake). Run the
+                    // reconnect chain inline so the UI sees Reconnecting
+                    // grow through the same backoff curve as a transport drop.
+                    consecutiveFailures = 1
+                    scheduleReconnect(consecutiveFailures, t)
+                }
             } catch (e: CancellationException) {
+                // Caller went away mid-connect (user left the remote
+                // screen). Don't leave a frozen "Reconnecting" behind with
+                // nothing driving it; the next connect() starts over.
+                if (_state.value !is AndroidTvState.Active) {
+                    teardownChannel()
+                    _state.value = AndroidTvState.Idle
+                }
                 throw e
-            } catch (t: Throwable) {
-                // Initial connect failed (TLS / handshake). Kick off the
-                // reconnect chain inline so the UI sees Reconnecting state
-                // grow through the same backoff curve as a transport drop.
-                consecutiveFailures = 1
-                scheduleReconnect(consecutiveFailures, t)
             }
         }
+    }
+
+    private fun teardownChannel() {
+        readerJob?.cancel()
+        runCatching { channel?.close() }
+        channel = null
+        scope?.cancel()
+        scope = null
     }
 
     private suspend fun attemptConnect(attempt: Int) {
@@ -182,32 +205,17 @@ class AndroidTvSession(
         // this, the previous attempt's socket stays half-open and its read
         // loop eventually fires onTransportClosed — competing with the new
         // channel for reconnect scheduling.
-        readerJob?.cancel()
-        runCatching { channel?.close() }
-        channel = null
-        scope?.cancel()
+        teardownChannel()
 
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = sc
-        val ch = AndroidTvRemoteChannel(device.host, device.port, clientMaterial, serverCertPin)
-        // Assign `channel = ch` before ch.connect so the onTransportClosed
-        // identity check (`closingChannel !== channel`) treats THIS channel
-        // as current even if its read loop fires immediately after launch.
-        channel = ch
-        try {
-            logD("attemptConnect: opening TLS to remote port")
-            // Pass `ch` through the closure so onTransportClosed can identify
-            // which channel reported the close — needed because our explicit
-            // teardown of a stale channel above also triggers its onClose,
-            // and we must ignore those stale fires.
-            readerJob = ch.connect { e -> onTransportClosed(ch, e) }
-            logD("attemptConnect: TLS up, sending RemoteConfigure (code1=622)")
-            // Handshake: Configure carries device info; SetActive turns
-            // the channel "on". The magic constant 622 matches every
-            // open-source sender (tronikos, atvremote-py, Google Home);
-            // its purpose is undocumented but TVs require it.
-            ch.send(RemoteMessage.Configure(
-                code1 = 622,
+        val ch = AndroidTvRemoteChannel(
+            host = device.host,
+            port = device.port,
+            clientMaterial = clientMaterial,
+            expectedServerCertSha256 = serverCertPin,
+            configureReply = RemoteMessage.Configure(
+                code1 = AndroidTvRemoteChannel.ACTIVE_FEATURES,
                 deviceInfo = RemoteDeviceInfo(
                     model = deviceModel,
                     vendor = "ScreenCast",
@@ -216,19 +224,36 @@ class AndroidTvSession(
                     packageName = "io.github.ddagunts.screencast",
                     appVersion = "1.0.0",
                 ),
-            ))
-            logD("attemptConnect: sending RemoteSetActive (active=622)")
-            ch.send(RemoteMessage.SetActive(active = 622))
+            ),
+        )
+        // Assign `channel = ch` before ch.connect so the onTransportClosed
+        // identity check (`closingChannel !== channel`) treats THIS channel
+        // as current even if its read loop fires immediately after launch.
+        channel = ch
+        // Subscribe before the socket opens: the TV pushes its volume right
+        // after the handshake, and a SharedFlow drops emissions that arrive
+        // before anyone is collecting.
+        sc.launch(start = CoroutineStart.UNDISPATCHED) { observeIncoming(ch) }
+        try {
+            logD("attemptConnect: opening TLS to remote port")
+            // Pass `ch` through the closure so onTransportClosed can identify
+            // which channel reported the close — needed because our explicit
+            // teardown of a stale channel above also triggers its onClose,
+            // and we must ignore those stale fires.
+            readerJob = ch.connect { e -> onTransportClosed(ch, e) }
+            // The TV drives the handshake (RemoteConfigure, then
+            // RemoteSetActive); the channel answers both. Sending either
+            // unprompted gets the connection rejected by some TVs.
+            logD("attemptConnect: TLS up, waiting for the TV's handshake")
+            withTimeout(HANDSHAKE_TIMEOUT_MS) { ch.awaitReady() }
 
-            sc.launch { observeIncoming(ch) }
             _state.value = AndroidTvState.Active
             logI("ATV session active to ${device.host}")
 
             // Reset the failure counter once we've been Active for
-            // STABILITY_GRACE_MS — a quick drop right after Active (e.g. the
-            // Basement TV rejection pattern: handshake → RemoteError → close)
-            // should keep growing the backoff so we eventually surface Error,
-            // not silently loop forever at 1s intervals.
+            // STABILITY_GRACE_MS — a quick drop right after Active should
+            // keep growing the backoff so we eventually surface Error, not
+            // silently loop forever at 1s intervals.
             stabilityJob?.cancel()
             stabilityJob = backgroundScope.launch {
                 delay(STABILITY_GRACE_MS)
@@ -240,17 +265,23 @@ class AndroidTvSession(
                 }
             }
         } catch (t: Throwable) {
-            logE("attemptConnect failed for ${device.host}:${device.port}", t)
+            val cause = if (t is TimeoutCancellationException) {
+                java.io.IOException("TV did not complete the remote handshake", t)
+            } else t
+            logE("attemptConnect failed for ${device.host}:${device.port}", cause)
             runCatching { ch.close() }
-            if (channel === ch) channel = null
+            if (channel === ch) {
+                channel = null
+                sc.cancel()
+            }
+            if (t is CancellationException && t !is TimeoutCancellationException) throw t
             if (manuallyClosed) {
                 _state.value = AndroidTvState.Idle
                 return
             }
-            // attemptConnect-thrown failures (TLS handshake, send errors)
-            // count against the same budget as transport closes. Bump and
-            // retry from the catch in scheduleReconnect.
-            throw t
+            // attemptConnect-thrown failures (TLS, handshake) count against
+            // the same budget as transport closes; the caller retries.
+            throw cause
         }
     }
 
@@ -267,19 +298,20 @@ class AndroidTvSession(
             _state.value = AndroidTvState.Idle
             return
         }
+        // Mid-handshake: attemptConnect is still waiting on this channel and
+        // will see the failure through awaitReady(), then retry itself.
+        if (!closingChannel.isReady) return
         logW("ATV transport closed: ${e?.message}")
-        // Single-flight: if a chain is already running (or queued behind
-        // openLock), don't start another. The earlier design launched a
-        // fresh CoroutineScope per close and each one independently scheduled
-        // a reconnect — every successful-then-immediately-failed attempt
-        // doubled the number of parallel chains, hammering the TV.
-        if (reconnectJob?.isActive == true) {
-            logD("reconnect already in flight; not scheduling another")
-            return
-        }
+        stabilityJob?.cancel()
         reconnectJob = backgroundScope.launch {
             openLock.withLock {
-                if (manuallyClosed) return@withLock
+                // Re-check under the lock: a connect() or another reconnect
+                // may have replaced the channel while we waited. Identity
+                // (not "is a reconnect running?") is the dedupe — the old
+                // single-flight check also swallowed a drop that landed
+                // while the previous chain was finishing, leaving the UI
+                // "Active" on a dead socket.
+                if (manuallyClosed || closingChannel !== channel) return@withLock
                 consecutiveFailures += 1
                 scheduleReconnect(consecutiveFailures, e ?: Throwable("transport closed"))
             }
@@ -291,9 +323,7 @@ class AndroidTvSession(
             logE("ATV ${device.host}: gave up after $MAX_RECONNECT_ATTEMPTS reconnect attempts", cause)
             _state.value = AndroidTvState.Error(cause.message ?: "ATV connection lost")
             // Tear down so a half-open socket doesn't keep firing onClose.
-            readerJob?.cancel()
-            runCatching { channel?.close() }
-            channel = null
+            teardownChannel()
             return
         }
         // Exponential backoff capped at 10 s. Matches Cast V2 reconnect
@@ -329,7 +359,7 @@ class AndroidTvSession(
                     logI("ATV ${device.host} app start notification: started=${msg.started}")
                 }
                 is RemoteMessage.Error -> {
-                    logE("ATV remote error: ${msg.message}")
+                    logE("ATV ${device.host} rejected a message: ${msg.description}")
                 }
                 is RemoteMessage.ImeKeyInject -> handleImeKeyInject(msg)
                 is RemoteMessage.ImeShowRequest -> handleImeShowRequest(msg)
@@ -339,11 +369,15 @@ class AndroidTvSession(
         }
     }
 
-    // TV announced a text-field state. Cache it so a subsequent
-    // openImePrompt() can pre-populate the sheet with what the TV
-    // actually has focused.
+    // TV announced a text-field state (focus change, or the result of an
+    // edit). Cache it so a subsequent openImePrompt() can pre-populate the
+    // sheet with what the TV actually has focused, and adopt its counters.
     private fun handleImeKeyInject(msg: RemoteMessage.ImeKeyInject) {
         val status = msg.textFieldStatus
+        imeCounter = msg.appInfo.counter
+        fieldCounter = status.counterField
+        hasImeCounter = imeCounter != 0
+        hasFieldCounter = fieldCounter != 0
         lastTvField = AndroidTvImePrompt(
             appPackage = msg.appInfo.appPackage,
             appLabel = msg.appInfo.label,
@@ -352,10 +386,13 @@ class AndroidTvSession(
             selectionStart = status.start,
             selectionEnd = status.end,
         )
+        logD("ime field: counters ime=$imeCounter field=$fieldCounter len=${status.value.length} sel=${status.start}..${status.end}")
     }
 
     private fun handleImeShowRequest(msg: RemoteMessage.ImeShowRequest) {
-        val status = msg.textFieldStatus
+        val status = msg.textFieldStatus ?: return
+        fieldCounter = status.counterField
+        hasFieldCounter = true
         // ImeShowRequest arrives without app_info — preserve whatever
         // ImeKeyInject most recently cached.
         val existing = lastTvField
@@ -367,27 +404,22 @@ class AndroidTvSession(
             selectionStart = status.start,
             selectionEnd = status.end,
         )
+        logD("ime show: field=$fieldCounter len=${status.value.length} sel=${status.start}..${status.end}")
     }
 
-    // Adopt both counters from the TV's echo without ever regressing.
-    // First echo seeds non-zero values; subsequent echoes confirm the TV
-    // accepted our edit and advance the sequence. We never bump locally
-    // (canonical Python pattern — see field declarations above).
+    // Fallback source for counters the last ImeKeyInject didn't carry.
+    // Taken as-is (the TV may legitimately lower them).
     private fun handleImeBatchEditEcho(msg: RemoteMessage.ImeBatchEdit) {
-        if (msg.imeCounter > imeCounter) imeCounter = msg.imeCounter
-        if (msg.fieldCounter > fieldCounter) fieldCounter = msg.fieldCounter
-        logD("ime echo: imeCtr=${msg.imeCounter} fieldCtr=${msg.fieldCounter} (local now ime=$imeCounter field=$fieldCounter)")
+        if (!hasImeCounter) imeCounter = msg.imeCounter
+        if (!hasFieldCounter) fieldCounter = msg.fieldCounter
+        logD("ime batch edit from TV: ime=${msg.imeCounter} field=${msg.fieldCounter} (using ime=$imeCounter field=$fieldCounter)")
     }
 
     fun disconnect() {
         manuallyClosed = true
         reconnectJob?.cancel(); reconnectJob = null
         stabilityJob?.cancel(); stabilityJob = null
-        readerJob?.cancel()
-        runCatching { channel?.close() }
-        channel = null
-        scope?.cancel()
-        scope = null
+        teardownChannel()
         consecutiveFailures = 0
         _state.value = AndroidTvState.Idle
         // IME state belongs to the connection — drop it so the next
@@ -397,6 +429,8 @@ class AndroidTvSession(
         lastTvField = null
         imeCounter = 0
         fieldCounter = 0
+        hasImeCounter = false
+        hasFieldCounter = false
         prevTvText = ""
     }
 
@@ -445,44 +479,41 @@ class AndroidTvSession(
         ch.send(RemoteMessage.AppLinkLaunchRequest(uri))
     }
 
-    // Push the phone-side full text buffer to the TV as one
-    // RemoteImeBatchEdit, span-replacing the entire previous content
-    // (`start=0, end=prevTvText.length, value=newText`).
+    // Bring the TV's field from prevTvText to `newText`. A RemoteImeBatchEdit
+    // *inserts* its value at the TV's cursor (canonical client: "The text
+    // is inserted at the cursor"); it does not replace the field or a span
+    // of it. Sending the whole buffer on every keystroke therefore
+    // re-inserted it each time ("Hel" then "Hell" → "HelHell…"). Instead:
     //
-    // Why not the canonical Python `start=end=len(newText)-1` shape?
-    // That shape is documented as "set field to value with cursor at
-    // len-1" but the wild firmware actually interprets it as a literal
-    // span insert at position len-1, so progressive sends compound:
-    //   send "h" into "":  insert at 0 → "h"          ✓
-    //   send "he" into "h": insert at 1 → "h"+"he" = "hhe"  ✗
-    //   send "hel" into "hhe": insert at 2 → "hh"+"hel"+"e" = "hhhele" ✗
-    // A full-range replacement [0..prev.length] unambiguously rewrites
-    // the field on this firmware. Canonical Python gets away with the
-    // len-1 shape because it's intended as a one-shot send into an
-    // empty field; our progressive on-screen-keyboard usage breaks it.
+    //   1. keep the common prefix,
+    //   2. press DEL once per character after it (cursor is at the end),
+    //   3. insert the rest of newText with one ImeBatchEdit, leaving the
+    //      cursor after it (start = end = inserted length, as canonical).
     //
-    // Counters: both ime_counter and field_counter ride on every frame.
-    // Per canonical Python, neither is ever bumped by the sender — they
-    // ratchet up via TV echoes only and stay at 0 until the first echo.
-    //
-    // Empty `newText` is a legitimate "clear the field" delete (the
-    // Backspace button shortens to empty); the wire shape stays valid
-    // because `start=0, end=prev.length, value=""` encodes cleanly.
-    suspend fun sendImeText(newText: String) {
-        val ch = channel ?: return logW("sendImeText: not connected")
-        if (_imePrompt.value == null) return logW("sendImeText: no active IME prompt")
+    // Typing at the end costs one small insert; editing mid-buffer re-sends
+    // the tail. Empty `newText` clears the field with DELs alone.
+    suspend fun sendImeText(newText: String) = imeLock.withLock {
+        val ch = channel ?: return@withLock logW("sendImeText: not connected")
+        if (_imePrompt.value == null) return@withLock logW("sendImeText: no active IME prompt")
         val prev = prevTvText
-        if (newText == prev) return
-        // Length only — the text may be a password.
-        logD("sendImeText: len=${newText.length} prevLen=${prev.length} imeCtr=$imeCounter fieldCtr=$fieldCounter")
-        ch.send(RemoteMessage.ImeBatchEdit(
-            imeCounter = imeCounter,
-            fieldCounter = fieldCounter,
-            editInfo = listOf(RemoteEditInfo(
-                insert = 1,
-                textFieldStatus = RemoteImeObject(start = 0, end = prev.length, value = newText),
-            )),
-        ))
+        if (newText == prev) return@withLock
+        // commonPrefixWith never splits a surrogate pair.
+        val keep = prev.commonPrefixWith(newText).length
+        val deletes = prev.codePointCount(keep, prev.length)
+        val insert = newText.substring(keep)
+        // Lengths only — the text may be a password.
+        logD("sendImeText: delete=$deletes insertLen=${insert.length} ime=$imeCounter field=$fieldCounter")
+        repeat(deletes) { ch.send(RemoteMessage.KeyInject(RemoteKeyCode.DEL, RemoteDirection.SHORT)) }
+        if (insert.isNotEmpty()) {
+            ch.send(RemoteMessage.ImeBatchEdit(
+                imeCounter = imeCounter,
+                fieldCounter = fieldCounter,
+                editInfo = listOf(RemoteEditInfo(
+                    insert = 1,
+                    textFieldStatus = RemoteImeObject(start = insert.length, end = insert.length, value = insert),
+                )),
+            ))
+        }
         prevTvText = newText
     }
 
@@ -535,5 +566,7 @@ class AndroidTvSession(
         // cycle in the Basement TV trace) but small enough that a real
         // long-running session resets promptly.
         private const val STABILITY_GRACE_MS = 10_000L
+        // From TLS-up to the TV's RemoteSetActive. Normally ~20 ms.
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
     }
 }

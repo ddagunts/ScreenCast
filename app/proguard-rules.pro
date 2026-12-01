@@ -29,6 +29,12 @@
 -keep class org.webrtc.** { *; }
 -keep interface org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+# Since webrtc-sdk 13x, JNI_OnLoad also resolves Chromium's jni_zero helper
+# classes (org.jni_zero.*) by name. The AAR ships no consumer rules, so
+# without this R8 renames them and JNI_OnLoad aborts with
+# "java_class == null in call to GetStaticMethodID" (0.15.0 crash).
+-keep class org.jni_zero.** { *; }
+-dontwarn org.jni_zero.**
 
 # Our AudioBufferCallback implementation is invoked from libwebrtc's native
 # audio thread via JNI. R8 can see the interface is kept but has no visible

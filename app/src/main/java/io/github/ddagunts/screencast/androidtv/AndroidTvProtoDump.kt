@@ -11,14 +11,18 @@ package io.github.ddagunts.screencast.androidtv
 // reverse-engineer the polo wire format empirically.
 object AndroidTvProtoDump {
 
-    fun dump(bytes: ByteArray): String {
+    // `redactStrings`: print text as its length only. For messages that can
+    // carry what the user types (IME edits — possibly passwords), so the
+    // structure, counters and cursor positions stay debuggable without
+    // the content reaching logcat or the shareable in-app log.
+    fun dump(bytes: ByteArray, redactStrings: Boolean = false): String {
         if (bytes.isEmpty()) return "(empty)"
         val sb = StringBuilder()
-        dumpInto(sb, bytes, depth = 0)
+        dumpInto(sb, bytes, depth = 0, redact = redactStrings)
         return sb.toString().trimEnd()
     }
 
-    private fun dumpInto(sb: StringBuilder, bytes: ByteArray, depth: Int) {
+    private fun dumpInto(sb: StringBuilder, bytes: ByteArray, depth: Int, redact: Boolean) {
         val indent = "  ".repeat(depth)
         var off = 0
         while (off < bytes.size) {
@@ -56,11 +60,21 @@ object AndroidTvProtoDump {
                     }
                     val inner = bytes.copyOfRange(n.toInt(), (n + len).toInt())
                     val asStr = inner.tryUtf8()
-                    val looksLikeProto = depth < 4 && len > 0 && looksLikeProto(inner)
+                    // Text (any UTF-8, no control bytes) can also parse as
+                    // a plausible submessage; when redacting, never recurse
+                    // into it, or its characters would print as numbers.
+                    // Real submessages nearly always contain a byte < 0x20
+                    // (small field tags, lengths).
+                    val textLike = inner.isNotEmpty() && inner.none { (it.toInt() and 0xFF) < 0x20 }
+                    val looksLikeProto = depth < 4 && len > 0 && looksLikeProto(inner) &&
+                        !(redact && textLike)
                     when {
                         looksLikeProto -> {
                             sb.append(indent).append("field $field submessage (${inner.size}B):\n")
-                            dumpInto(sb, inner, depth + 1)
+                            dumpInto(sb, inner, depth + 1, redact)
+                        }
+                        redact -> {
+                            sb.append(indent).append("field $field len-delim (${inner.size}B, redacted)\n")
                         }
                         asStr != null -> {
                             sb.append(indent).append("field $field string = \"$asStr\"\n")
