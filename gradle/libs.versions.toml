@@ -1,27 +1,24 @@
 [versions]
-agp = "9.2.1"
-kotlin = "2.4.0"
-composeBom = "2026.06.00"
+agp = "9.5.3"
+kotlin = "2.4.21"
+composeBom = "2026.11.01"
 activityCompose = "1.13.0"
-lifecycle = "2.10.0"
+lifecycle = "2.11.1"
 coroutines = "1.11.0"
-ktor = "3.5.0"
+ktor = "3.6.2"
 # Community-maintained open-source WebRTC build for Android. Published under
 # BSD-3 from Chromium source tarballs; the AAR bundles libjingle_peerconnection
 # natives for armeabi-v7a, arm64-v8a, x86, x86_64. This is the pragmatic stand-in
 # for "build libwebrtc from Chromium source ourselves" — swap for an in-tree
 # build later without touching any code that references org.webrtc.*.
-webrtcSdk = "125.6422.07"
+webrtcSdk = "150.7871.09"
 junit = "4.13.2"
-robolectric = "4.14.1"
-androidxTestCore = "1.6.1"
-orgJson = "20240303"
+robolectric = "4.18.1"
+androidxTestCore = "1.7.0"
+orgJson = "20260814"
 # androidx.security stores the per-app client cert + key for ATV pairing
 # behind a Keystore-derived AES-256-GCM master key.
-securityCrypto = "1.1.0-alpha06"
-# DataStore-Preferences for paired-device metadata (friendly name, model,
-# last-seen MAC). Cert material is in EncryptedFile, not here.
-datastorePreferences = "1.1.1"
+securityCrypto = "1.1.0"
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -43,7 +40,6 @@ robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "
 androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
-androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastorePreferences" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

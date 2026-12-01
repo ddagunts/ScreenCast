@@ -25,7 +25,7 @@ class VideoEncoder(
 
     private lateinit var codec: MediaCodec
     lateinit var inputSurface: Surface; private set
-    private var running = false
+    @Volatile private var running = false
     private var sink: Sink? = null
     private var drainThread: Thread? = null
     private var syncThread: Thread? = null

@@ -1,14 +1,10 @@
 package io.github.ddagunts.screencast.cast
 
 import android.content.Context
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
 import android.os.Build
-import io.github.ddagunts.screencast.util.logD
-import io.github.ddagunts.screencast.util.logE
+import io.github.ddagunts.screencast.util.NsdBrowser
 import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 data class CastDevice(val name: String, val host: String, val port: Int)
@@ -17,59 +13,34 @@ data class CastDevice(val name: String, val host: String, val port: Int)
 // device skips mDNS, so we use this default.
 const val CHROMECAST_DEFAULT_PORT = 8009
 
-class CastDiscovery(context: Context) {
-    private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
-    private val devices = mutableMapOf<String, CastDevice>()
-    private val _flow = MutableStateFlow<List<CastDevice>>(emptyList())
-    val flow: StateFlow<List<CastDevice>> = _flow
-
-    private val listener = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(type: String) = logI("mDNS discovery started ($type)")
-        override fun onDiscoveryStopped(type: String) = logI("mDNS discovery stopped")
-        override fun onStartDiscoveryFailed(type: String, e: Int) = logE("discovery start failed $e")
-        override fun onStopDiscoveryFailed(type: String, e: Int) = logE("discovery stop failed $e")
-        override fun onServiceFound(info: NsdServiceInfo) {
-            logD("found: ${info.serviceName}")
-            resolve(info)
-        }
-        override fun onServiceLost(info: NsdServiceInfo) {
-            logI("lost: ${info.serviceName}")
-            devices.remove(info.serviceName)
-            _flow.value = devices.values.sortedBy { it.name }
-        }
-    }
-
-    private fun resolve(info: NsdServiceInfo) {
-        if (Build.VERSION.SDK_INT >= 34) {
-            nsd.registerServiceInfoCallback(info, { it.run() }, object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(e: Int) {}
-                override fun onServiceUpdated(updated: NsdServiceInfo) = onResolved(info.serviceName, updated)
-                override fun onServiceLost() {}
-                override fun onServiceInfoCallbackUnregistered() {}
-            })
-        } else {
-            @Suppress("DEPRECATION")
-            nsd.resolveService(info, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(i: NsdServiceInfo, e: Int) = logE("resolve failed $e for ${i.serviceName}")
-                override fun onServiceResolved(i: NsdServiceInfo) = onResolved(info.serviceName, i)
-            })
-        }
-    }
-
-    private fun onResolved(key: String, info: NsdServiceInfo) {
+// Process-wide Chromecast browser, shared by the HLS and WebRTC screens so
+// they don't run two identical mDNS scans. start()/stop() are
+// reference-counted; see NsdBrowser.
+class CastDiscovery private constructor(context: Context) {
+    private val browser = NsdBrowser(context, "_googlecast._tcp", sortKey = { it.name }) { info ->
         val address = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses.firstOrNull()
         else @Suppress("DEPRECATION") info.host
-        val host = address?.hostAddress ?: run {
+        val host = address?.hostAddress
+        if (host == null) {
             logW("resolved ${info.serviceName} but no host address — skipping")
-            return
+            return@NsdBrowser null
         }
         val friendly = info.attributes["fn"]?.let { String(it, Charsets.UTF_8) } ?: info.serviceName
-        val device = CastDevice(friendly, host, info.port)
-        devices[key] = device
-        _flow.value = devices.values.sortedBy { it.name }
         logI("resolved: $friendly @ $host:${info.port}")
+        CastDevice(friendly, host, info.port)
     }
 
-    fun start() = nsd.discoverServices("_googlecast._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
-    fun stop() = runCatching { nsd.stopServiceDiscovery(listener) }
+    val flow: StateFlow<List<CastDevice>> = browser.flow
+
+    fun start() = browser.start()
+    fun stop() = browser.stop()
+
+    companion object {
+        @Volatile private var instance: CastDiscovery? = null
+
+        fun get(context: Context): CastDiscovery =
+            instance ?: synchronized(this) {
+                instance ?: CastDiscovery(context.applicationContext).also { instance = it }
+            }
+    }
 }

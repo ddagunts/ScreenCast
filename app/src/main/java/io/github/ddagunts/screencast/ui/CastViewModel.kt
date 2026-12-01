@@ -23,7 +23,18 @@ import io.github.ddagunts.screencast.util.ManualHostsStore
 
 class CastViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val discovery = CastDiscovery(app).also { it.start() }
+    private val discovery = CastDiscovery.get(app)
+
+    // mDNS browsing runs only while the UI is visible (MainActivity drives
+    // this from onStart/onStop); scanning in the background just costs
+    // battery and multicast traffic.
+    private var discovering = false
+
+    fun setDiscoveryActive(active: Boolean) {
+        if (active == discovering) return
+        discovering = active
+        if (active) discovery.start() else discovery.stop()
+    }
 
     // Manual IPs entered by the user. Merged with mDNS results into a single
     // surfaced `discovered` flow so the picker UI doesn't need to care which
@@ -197,7 +208,7 @@ class CastViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        discovery.stop()
+        setDiscoveryActive(false)
         super.onCleared()
     }
 }

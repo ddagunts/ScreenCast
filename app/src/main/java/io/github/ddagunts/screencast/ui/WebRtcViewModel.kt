@@ -18,14 +18,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 
-// Separate ViewModel from CastViewModel — its discovery lifecycle is
-// independent (you can leave the WebRTC screen and HLS mode keeps scanning;
-// this VM's NsdManager listener stops when the user navigates off). The
-// active-session flow is a single nullable snapshot, matching the FGS's
-// single-peer design.
+// Separate ViewModel from CastViewModel. Both observe the same process-wide
+// CastDiscovery (one mDNS scan for the two modes). The active-session flow is
+// a single nullable snapshot, matching the FGS's single-peer design.
 class WebRtcViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val discovery = CastDiscovery(app).also { it.start() }
+    private val discovery = CastDiscovery.get(app)
+
+    // mDNS browsing runs only while the UI is visible (MainActivity drives
+    // this from onStart/onStop); scanning in the background just costs
+    // battery and multicast traffic.
+    private var discovering = false
+
+    fun setDiscoveryActive(active: Boolean) {
+        if (active == discovering) return
+        discovering = active
+        if (active) discovery.start() else discovery.stop()
+    }
 
     // Shared "cast" manual-hosts store with CastViewModel — same underlying
     // Chromecast targets, so a manual add in one mode is visible in the other.
@@ -131,7 +140,7 @@ class WebRtcViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        discovery.stop()
+        setDiscoveryActive(false)
         super.onCleared()
     }
 }

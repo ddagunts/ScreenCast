@@ -27,14 +27,19 @@ val releaseSigningReady =
 
 android {
     namespace = "io.github.ddagunts.screencast"
-    compileSdk = 36
+    // Compose BOM 2026.11 (animation 1.13 / material3 1.5) requires
+    // compileSdk 37.1+. targetSdk stays at 36 — bumping it opts into new
+    // runtime behavior and is a separate change.
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "io.github.ddagunts.screencast"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "0.14.1"
+        versionCode = 32
+        versionName = "0.15.0"
     }
 
     signingConfigs {
@@ -127,13 +132,12 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
 
     // Android TV Remote v2: EncryptedFile for the per-app client cert/key
-    // (Keystore-derived AES-256-GCM master key) and DataStore-Preferences
-    // for paired-device metadata. Protobuf message types are hand-rolled
+    // (Keystore-derived AES-256-GCM master key). Paired-device metadata
+    // lives in plain SharedPreferences. Protobuf message types are hand-rolled
     // in androidtv/AndroidTvProto.kt (mirror of cast/CastMessage.kt) since
     // neither protobuf-gradle-plugin 0.9.5 nor Wire 5 currently support
     // AGP 9's built-in Kotlin — both refuse to apply.
     implementation(libs.androidx.security.crypto)
-    implementation(libs.androidx.datastore.preferences)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

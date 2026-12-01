@@ -21,6 +21,7 @@ import io.github.ddagunts.screencast.util.NetworkUtils
 import io.github.ddagunts.screencast.util.logE
 import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,8 +67,10 @@ class WebRtcCastSession(
 
     private var scope: CoroutineScope? = null
     private var readerJob: Job? = null
-    private var transportId: String? = null
-    private var sessionId: String? = null
+    // Written by handleIncoming on the IO reader thread, read by callers on
+    // other threads.
+    @Volatile private var transportId: String? = null
+    @Volatile private var sessionId: String? = null
     private var peer: WebRtcPeer? = null
 
     @Volatile private var lastHeartbeatMs: Long = 0L
@@ -93,6 +96,8 @@ class WebRtcCastSession(
             readerJob = channel.connect { e ->
                 _state.value = WebRtcState.Error(e?.message ?: "disconnected")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             logE("webrtc connect failed", e)
             _state.value = WebRtcState.Error(e.message ?: "connect failed")
@@ -185,7 +190,10 @@ class WebRtcCastSession(
         // the default routing again (including any VPN the user has on).
         runCatching { unbindProcessFromNetwork() }
             .onFailure { logW("close: unbindProcessFromNetwork: $it") }
-        _state.value = WebRtcState.Idle
+        // Keep an Error (heartbeat timeout, LOAD_FAILED, …) visible: close()
+        // runs right after those are reported, and overwriting them with Idle
+        // meant the user never saw why the session ended.
+        if (_state.value !is WebRtcState.Error) _state.value = WebRtcState.Idle
     }
 
     private fun bindProcessToWifi() {

@@ -50,11 +50,20 @@ class AndroidTvRemoteChannel(
             runCatching {
                 while (true) {
                     val frame = AndroidTvFraming.readFrame(s.inputStream)
-                    // Schema-less ground-truth dump first — if our
-                    // RemoteMessage decoder is wrong, this still shows
-                    // exactly what the TV sent.
-                    logI("<< remote frame structure:\n${AndroidTvProtoDump.dump(frame)}")
-                    val msg = RemoteMessage.decode(frame)
+                    // Schema-less ground-truth dump — if our RemoteMessage
+                    // decoder is wrong, this still shows exactly what the TV
+                    // sent. Debug level: the TV pings every few seconds.
+                    val msg = try {
+                        RemoteMessage.decode(frame)
+                    } catch (e: Throwable) {
+                        logD("<< undecodable remote frame:\n${AndroidTvProtoDump.dump(frame)}")
+                        throw e
+                    }
+                    if (msg.carriesUserText()) {
+                        logD("<< remote ${msg::class.simpleName} (text-field content not logged)")
+                    } else {
+                        logD("<< remote frame structure:\n${AndroidTvProtoDump.dump(frame)}")
+                    }
                     when (msg) {
                         is RemoteMessage.PingRequest -> {
                             // Canonical schema: ping_request at field 8,
@@ -98,12 +107,24 @@ class AndroidTvRemoteChannel(
     // withContext switch this would crash on the user's first key tap.
     suspend fun send(msg: RemoteMessage) = withContext(Dispatchers.IO) {
         val data = msg.encode()
-        logI(">> remote ${msg::class.simpleName} structure:\n${AndroidTvProtoDump.dump(data)}")
+        if (msg.carriesUserText()) {
+            logD(">> remote ${msg::class.simpleName} (text-field content not logged)")
+        } else {
+            logD(">> remote ${msg::class.simpleName} structure:\n${AndroidTvProtoDump.dump(data)}")
+        }
         writeLock.withLock {
             val s = socket ?: error("ATV channel not connected")
             AndroidTvFraming.writeFrame(s.outputStream, data)
         }
     }
+
+    // IME messages carry whatever the user types into a TV text field —
+    // including passwords on login screens. Never dump their payload into
+    // logcat or the in-app log panel (whose contents users copy and share).
+    private fun RemoteMessage.carriesUserText(): Boolean =
+        this is RemoteMessage.ImeBatchEdit ||
+            this is RemoteMessage.ImeKeyInject ||
+            this is RemoteMessage.ImeShowRequest
 
     fun close() {
         scope?.cancel()

@@ -40,15 +40,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.Base64
+import kotlin.concurrent.thread
 
 class CastForegroundService : Service() {
 
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    // Main-thread confined: onStartCommand runs on main, and so does every
+    // coroutine here, so `sessions`, `sessionJobs`, `config` and the
+    // pipeline fields are only ever touched from one thread. Blocking network
+    // I/O lives in CastChannel, which hops to Dispatchers.IO itself.
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
     // Shared encoder pipeline — started on first device, torn down when the
     // session map empties. `pipelineUrl` is the authoritative signal that the
@@ -59,6 +65,7 @@ class CastForegroundService : Service() {
     private var server: HttpStreamServer? = null
     private var segmenter: HlsSegmenter? = null
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var pipelineUrl: String? = null
     private var config: StreamConfig = StreamConfig()
@@ -135,13 +142,7 @@ class CastForegroundService : Service() {
         }
         if (sessions.size >= MAX_DEVICES) {
             logW("max $MAX_DEVICES devices reached; refusing $host")
-            _devices.value = _devices.value + (host to DeviceCast(
-                device = dev,
-                castState = "ERROR",
-                playerState = "IDLE",
-                volume = CastVolume(),
-                errorMessage = "Max $MAX_DEVICES devices reached",
-            ))
+            emitDeviceError(dev, "Max $MAX_DEVICES devices reached")
             return
         }
 
@@ -264,13 +265,16 @@ class CastForegroundService : Service() {
             emitDeviceError(dev, "media projection unavailable — consent likely denied")
             stopSelfIfEmpty(); return
         }
-        proj.registerCallback(object : MediaProjection.Callback() {
+        // null handler = callbacks on the calling (main) thread's looper.
+        val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 logI("MediaProjection stopped — tearing all sessions down")
                 stopAll()
             }
-        }, null)
+        }
+        proj.registerCallback(callback, null)
         projection = proj
+        projectionCallback = callback
         acquireWakeLock()
 
         val seg = HlsSegmenter(
@@ -399,7 +403,7 @@ class CastForegroundService : Service() {
         // `priorHosts` only holds devices that were already live.
         val priorHosts = sessions.keys.toList()
         val sync = config.syncStart && priorHosts.isNotEmpty()
-        _devices.value = _devices.value + (host to DeviceCast(
+        putDevice(DeviceCast(
             device = dev,
             castState = "CONNECTING",
             playerState = "IDLE",
@@ -436,26 +440,25 @@ class CastForegroundService : Service() {
             // child jobs — cancelled when the parent (sessionJobs[host]) is cancelled
             launch {
                 s.state.collect { cs ->
-                    val current = _devices.value[host] ?: return@collect
-                    _devices.value = _devices.value + (host to when (cs) {
-                        is CastState.Idle -> current.copy(castState = "IDLE")
-                        is CastState.Connecting -> current.copy(castState = "CONNECTING", errorMessage = null)
-                        is CastState.Casting -> current.copy(castState = "CASTING", errorMessage = null)
-                        is CastState.Error -> current.copy(castState = "ERROR", errorMessage = cs.message)
-                    })
+                    updateDevice(host) { current ->
+                        when (cs) {
+                            is CastState.Idle -> current.copy(castState = "IDLE")
+                            is CastState.Connecting -> current.copy(castState = "CONNECTING", errorMessage = null)
+                            is CastState.Casting -> current.copy(castState = "CASTING", errorMessage = null)
+                            is CastState.Error -> current.copy(castState = "ERROR", errorMessage = cs.message)
+                        }
+                    }
                     refreshNotification()
                 }
             }
             launch {
                 s.playerState.collect { ps ->
-                    val current = _devices.value[host] ?: return@collect
-                    _devices.value = _devices.value + (host to current.copy(playerState = ps))
+                    updateDevice(host) { it.copy(playerState = ps) }
                 }
             }
             launch {
                 s.volume.collect { v ->
-                    val current = _devices.value[host] ?: return@collect
-                    _devices.value = _devices.value + (host to current.copy(volume = v))
+                    updateDevice(host) { it.copy(volume = v) }
                 }
             }
             // LOAD with autoplay=false in sync mode — receiver buffers but does
@@ -546,8 +549,21 @@ class CastForegroundService : Service() {
         logI("syncAlign: post-seek currentTimes { $after }")
     }
 
+    private fun putDevice(entry: DeviceCast) {
+        _devices.update { it + (entry.device.host to entry) }
+    }
+
+    // Transforms the entry for `host` if it is still present; a stopped
+    // device's late state emission must not re-add it.
+    private inline fun updateDevice(host: String, crossinline transform: (DeviceCast) -> DeviceCast) {
+        _devices.update { m ->
+            val current = m[host] ?: return@update m
+            m + (host to transform(current))
+        }
+    }
+
     private fun emitDeviceError(dev: CastDevice, message: String) {
-        _devices.value = _devices.value + (dev.host to DeviceCast(
+        putDevice(DeviceCast(
             device = dev,
             castState = "ERROR",
             playerState = "IDLE",
@@ -565,7 +581,7 @@ class CastForegroundService : Service() {
         val session = sessions.remove(host)
         sessionJobs.remove(host)?.cancel()
         runCatching { session?.stop() }.onFailure { logW("stopDevice($host): $it") }
-        _devices.value = _devices.value - host
+        _devices.update { it - host }
         if (sessions.isEmpty()) {
             teardownPipeline()
         } else {
@@ -588,16 +604,28 @@ class CastForegroundService : Service() {
     private fun teardownPipeline() {
         maintainJob?.cancel()
         maintainJob = null
-        runCatching { capture?.stop() }.onFailure { logW("teardown capture: $it") }
-        runCatching { encoder?.stop() }.onFailure { logW("teardown encoder: $it") }
-        runCatching { audioEncoder?.stop() }.onFailure { logW("teardown audioEncoder: $it") }
-        runCatching { server?.stop() }.onFailure { logW("teardown server: $it") }
-        runCatching { projection?.stop() }.onFailure { logW("teardown projection: $it") }
         releaseWakeLock()
+        val cap = capture; val enc = encoder; val aEnc = audioEncoder
+        val srv = server; val proj = projection; val cb = projectionCallback
         capture = null; encoder = null; audioEncoder = null
-        server = null; segmenter = null; projection = null
+        server = null; segmenter = null; projection = null; projectionCallback = null
         pipelineUrl = null
-        logW("pipeline torn down")
+        if (cap == null && enc == null && aEnc == null && srv == null && proj == null) return
+        // Our own stop() below must not re-enter stopAll() via onStop.
+        if (proj != null && cb != null) runCatching { proj.unregisterCallback(cb) }
+        // Stopping the encoders joins their worker threads and Ktor's stop()
+        // waits out its grace period — up to ~2.5 s in total, which used to
+        // freeze the UI (and onStartCommand) when the user tapped Stop. None
+        // of it has to happen on main, and the fields are already cleared, so
+        // a new cast can start while the old pipeline finishes shutting down.
+        thread(name = "hls-pipeline-teardown") {
+            runCatching { cap?.stop() }.onFailure { logW("teardown capture: $it") }
+            runCatching { enc?.stop() }.onFailure { logW("teardown encoder: $it") }
+            runCatching { aEnc?.stop() }.onFailure { logW("teardown audioEncoder: $it") }
+            runCatching { srv?.stop() }.onFailure { logW("teardown server: $it") }
+            runCatching { proj?.stop() }.onFailure { logW("teardown projection: $it") }
+            logW("pipeline torn down")
+        }
     }
 
     // Don't tear down the service while the UI still shows cast entries —
@@ -614,7 +642,7 @@ class CastForegroundService : Service() {
     private fun removeSession(host: String) {
         sessions.remove(host)
         sessionJobs.remove(host)?.cancel()
-        _devices.value = _devices.value - host
+        _devices.update { it - host }
         if (sessions.isEmpty()) teardownPipeline()
         stopSelfIfEmpty()
     }

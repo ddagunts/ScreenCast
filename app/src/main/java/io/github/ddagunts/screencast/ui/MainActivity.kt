@@ -7,13 +7,15 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -60,6 +62,12 @@ class MainActivity : ComponentActivity() {
     ) { /* no-op; caller falls back if denied */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // targetSdk 35+ is drawn edge-to-edge on Android 15+ regardless;
+        // enableEdgeToEdge() makes every API level behave the same and picks
+        // status/navigation bar icon colors that contrast with the theme
+        // (the old windowLightStatusBar=false gave white icons on the light
+        // dynamic scheme).
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         requestPermissionsIfNeeded()
         setContent {
@@ -67,6 +75,22 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) { AppScaffold(vm, webRtcVm, atvVm) }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        setDiscoveryActive(true)
+    }
+
+    override fun onStop() {
+        setDiscoveryActive(false)
+        super.onStop()
+    }
+
+    private fun setDiscoveryActive(active: Boolean) {
+        vm.setDiscoveryActive(active)
+        webRtcVm.setDiscoveryActive(active)
+        atvVm.setDiscoveryActive(active)
     }
 
     private fun requestPermissionsIfNeeded() {
@@ -138,7 +162,9 @@ private fun AppScaffold(
             },
         )
     }) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad)) {
+        // With edge-to-edge the window no longer resizes for the keyboard,
+        // so pad for it here (minus what the Scaffold already applied).
+        Box(Modifier.fillMaxSize().padding(pad).consumeWindowInsets(pad).imePadding()) {
             when (screen) {
                 Screen.Cast -> CastScreenRoot(
                     castMode = castMode,

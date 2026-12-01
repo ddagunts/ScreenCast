@@ -13,8 +13,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetSocketAddress
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
@@ -26,24 +28,42 @@ class CastChannel(
     private val host: String,
     private val port: Int,
 ) {
-    private var socket: SSLSocket? = null
-    private var out: DataOutputStream? = null
-    private var scope: CoroutineScope? = null
+    @Volatile private var socket: SSLSocket? = null
+    @Volatile private var out: DataOutputStream? = null
+    @Volatile private var scope: CoroutineScope? = null
+    // Set by close() so the read loop can tell our own teardown (the socket
+    // closing under a blocked read) apart from the receiver going away.
+    @Volatile private var closed = false
     private val writeLock = Mutex()
 
     private val _incoming = MutableSharedFlow<CastMessage>(extraBufferCapacity = 256)
     val incoming = _incoming.asSharedFlow()
 
-    fun connect(onClose: (Throwable?) -> Unit): Job {
-        val factory = trustAllFactory()
-        val s = factory.createSocket(host, port) as SSLSocket
-        s.startHandshake()
+    // Opens the TLS connection and starts the read loop; returns the loop's
+    // Job. Socket work runs on Dispatchers.IO so callers on any dispatcher
+    // are safe. The connect and handshake are both bounded: without that, a
+    // mistyped manual IP blocked for the OS TCP timeout (minutes).
+    // `onClose` fires only when the connection drops on its own, never as a
+    // result of close().
+    suspend fun connect(onClose: (Throwable?) -> Unit): Job = withContext(Dispatchers.IO) {
+        val s = trustAllFactory().createSocket() as SSLSocket
+        try {
+            s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            s.soTimeout = HANDSHAKE_TIMEOUT_MS
+            s.startHandshake()
+            // The read loop blocks indefinitely between messages; liveness
+            // is the heartbeat's job, not the socket timeout's.
+            s.soTimeout = 0
+        } catch (t: Throwable) {
+            runCatching { s.close() }
+            throw t
+        }
         socket = s
         out = DataOutputStream(s.outputStream)
         val scope = CoroutineScope(Dispatchers.IO)
-        this.scope = scope
+        this@CastChannel.scope = scope
         logI("TLS connected to $host:$port")
-        return scope.launch {
+        scope.launch {
             val input = DataInputStream(s.inputStream)
             runCatching {
                 while (true) {
@@ -56,6 +76,7 @@ class CastChannel(
                     _incoming.emit(msg)
                 }
             }.onFailure { e ->
+                if (closed) return@onFailure
                 logE("read loop ended", e)
                 onClose(e)
             }
@@ -64,16 +85,19 @@ class CastChannel(
 
     suspend fun send(msg: CastMessage) {
         val data = msg.encode()
-        writeLock.withLock {
-            val o = out ?: error("not connected")
-            o.writeInt(data.size)
-            o.write(data)
-            o.flush()
+        withContext(Dispatchers.IO) {
+            writeLock.withLock {
+                val o = out ?: error("not connected")
+                o.writeInt(data.size)
+                o.write(data)
+                o.flush()
+            }
         }
         logD(">> ${msg.namespace} ${msg.payloadUtf8.take(500)}")
     }
 
     fun close() {
+        closed = true
         scope?.cancel()
         runCatching { socket?.close() }
         socket = null; out = null
@@ -93,5 +117,10 @@ class CastChannel(
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(tm), SecureRandom())
         return ctx.socketFactory
+    }
+
+    private companion object {
+        const val CONNECT_TIMEOUT_MS = 8_000
+        const val HANDSHAKE_TIMEOUT_MS = 10_000
     }
 }

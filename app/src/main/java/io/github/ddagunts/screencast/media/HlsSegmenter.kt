@@ -62,7 +62,12 @@ class HlsSegmenter(
     }
 
     override fun onAacFrame(data: ByteArray, ptsUs: Long) {
-        synchronized(audioLock) { pendingAudio.addLast(data to ptsUs) }
+        synchronized(audioLock) {
+            // Audio is only drained up to the latest video PTS. Cap the
+            // backlog so a stalled video encoder can't grow it without bound.
+            if (pendingAudio.size >= MAX_PENDING_AUDIO_FRAMES) pendingAudio.removeFirst()
+            pendingAudio.addLast(data to ptsUs)
+        }
     }
 
     private fun drainAudioUpTo(videoPts: Long) {
@@ -127,5 +132,10 @@ class HlsSegmenter(
     fun reset() {
         segments.clear(); order.clear()
         currentStartUs = -1; currentEndUs = -1
+    }
+
+    private companion object {
+        // ~12 s of AAC at 44.1 kHz (1024 samples per frame).
+        const val MAX_PENDING_AUDIO_FRAMES = 512
     }
 }

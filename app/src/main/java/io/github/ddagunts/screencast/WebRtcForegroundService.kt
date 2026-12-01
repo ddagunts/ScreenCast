@@ -18,6 +18,9 @@ import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
 import io.github.ddagunts.screencast.webrtc.WebRtcCastSession
 import io.github.ddagunts.screencast.webrtc.WebRtcState
+import io.github.ddagunts.screencast.cast.CastVolume
+import io.github.ddagunts.screencast.webrtc.WebRtcConfigStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 // Separate FGS from the HLS-mode CastForegroundService. Only ever runs one
@@ -33,6 +37,11 @@ import kotlinx.coroutines.launch
 // bother.
 // Second-device casting would require a second PeerConnection + a second
 // MediaProjection, which re-prompts the user and doubles CPU. Out of scope.
+//
+// Threading: `session`, `sessionJob` and `wakeLock` are only touched on the
+// main thread (onStartCommand, onDestroy, and coroutines explicitly posted
+// to Dispatchers.Main). Session state collectors run on Dispatchers.Default
+// and only write the thread-safe `_session` flow, via update {}.
 class WebRtcForegroundService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -88,73 +97,110 @@ class WebRtcForegroundService : Service() {
             stopSelfIfIdle()
             return
         }
+        val device = CastDevice(name, host, port)
+        // This start came through startForegroundService(), so we must call
+        // startForeground() even when we're about to report an error: a
+        // service that stops (or idles) without doing so crashes the app with
+        // ForegroundServiceDidNotStartInTimeException.
         if (appId.isBlank()) {
             logE("webrtc: ACTION_START with empty appId")
             _session.value = SessionSnapshot(
-                device = CastDevice(name, host, port),
+                device = device,
                 status = "ERROR",
                 errorMessage = "custom App ID is empty",
             )
-            stopSelfIfIdle()
+            startForegroundNow(name)
             return
         }
 
+        _session.value = SessionSnapshot(device = device, status = "CONNECTING")
         startForegroundNow(name)
         acquireWakeLock()
-
-        val device = CastDevice(name, host, port)
-        _session.value = SessionSnapshot(device = device, status = "CONNECTING")
 
         // Snapshot the user's tunable prefs here — the session holds the
         // values for its lifetime. Changing prefs mid-cast has no effect
         // (UI disables the controls while casting); the next startCast
         // picks up any changes.
-        val cfg = io.github.ddagunts.screencast.webrtc.WebRtcConfigStore(this).snapshot()
+        val cfg = WebRtcConfigStore(this).snapshot()
         val s = WebRtcCastSession(this, device, cfg)
         session = s
         sessionJob = scope.launch {
-            // Observe state and mirror to the global flow so the UI can see it.
+            // Observe state and mirror it to the global flow so the UI can
+            // see it. Every write goes through update {} and leaves a null
+            // snapshot alone: once stopCast() has cleared the flow, a late
+            // emission from this (already cancelled) collector must not
+            // resurrect the card.
             launch {
+                var started = false
                 s.state.collect { st ->
-                    val currentVol = _session.value?.volume
-                        ?: io.github.ddagunts.screencast.cast.CastVolume()
-                    _session.value = when (st) {
-                        is WebRtcState.Idle -> null
-                        is WebRtcState.Connecting -> SessionSnapshot(device, "CONNECTING", volume = currentVol)
-                        is WebRtcState.Launching -> SessionSnapshot(device, "LAUNCHING", volume = currentVol)
-                        is WebRtcState.Signaling -> SessionSnapshot(device, "SIGNALING", volume = currentVol)
-                        is WebRtcState.Casting -> SessionSnapshot(device, "CASTING", volume = currentVol)
-                        is WebRtcState.Error -> SessionSnapshot(device, "ERROR", st.message, volume = currentVol)
+                    val status = when (st) {
+                        // Idle is both the initial value and the terminal
+                        // state after the receiver ends the session (CLOSE,
+                        // BYE, peer CLOSED). Only the latter means "done".
+                        is WebRtcState.Idle -> {
+                            if (started) onSessionEnded(s, error = null)
+                            return@collect
+                        }
+                        is WebRtcState.Error -> {
+                            onSessionEnded(s, error = st.message)
+                            return@collect
+                        }
+                        is WebRtcState.Connecting -> "CONNECTING"
+                        is WebRtcState.Launching -> "LAUNCHING"
+                        is WebRtcState.Signaling -> "SIGNALING"
+                        is WebRtcState.Casting -> "CASTING"
                     }
+                    started = true
+                    _session.update { it?.copy(status = status, errorMessage = null) }
                     refreshNotification()
-                    if (st is WebRtcState.Idle || st is WebRtcState.Error) {
-                        // Error state is terminal here — the session can't
-                        // recover (no retry path for launch/ICE failures yet).
-                        // Hold the ERROR in the flow so the UI shows "why" and
-                        // let the user tap Stop to dismiss.
-                    }
                 }
             }
             // Mirror receiver volume onto the snapshot so the UI slider tracks
             // device-side changes (mute button on the TV, Google Home app, etc).
             launch {
-                s.volume.collect { v ->
-                    val snap = _session.value ?: return@collect
-                    _session.value = snap.copy(volume = v)
-                }
+                s.volume.collect { v -> _session.update { it?.copy(volume = v) } }
             }
-            runCatching {
+            try {
                 s.startCast(appId, data) {
                     // MediaProjection revoked from the notification — treat
-                    // as an explicit stop.
+                    // as an explicit stop. Arrives on libwebrtc's capture
+                    // thread, so hop to main before touching service state.
                     logW("webrtc: projection onStop → stopping service")
-                    stopCast()
+                    scope.launch(Dispatchers.Main.immediate) {
+                        if (session === s) stopCast()
+                    }
                 }
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                // stopCast() cancelled us mid-start. Not an error.
+                throw e
+            } catch (e: Throwable) {
                 logE("webrtc: startCast threw", e)
-                _session.value = SessionSnapshot(device, "ERROR", e.message ?: "start failed")
-                refreshNotification()
+                onSessionEnded(s, e.message ?: "start failed")
             }
+        }
+    }
+
+    // Called from session observers (any thread) when `s` has finished.
+    // A clean end (receiver closed the app) stops the service outright. A
+    // failure releases the capture, wake lock and network binding right
+    // away but keeps the ERROR snapshot so the UI can show why; the user
+    // dismisses it with Stop, which runs stopCast().
+    private fun onSessionEnded(s: WebRtcCastSession, error: String?) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (session !== s) return@launch // already stopped or replaced
+            if (error == null) {
+                logI("webrtc: receiver ended the session")
+                stopCast()
+                return@launch
+            }
+            logW("webrtc: session failed: $error")
+            sessionJob?.cancel()
+            sessionJob = null
+            runCatching { s.stop() }.onFailure { logW("onSessionEnded: stop: $it") }
+            session = null
+            releaseWakeLock()
+            _session.update { it?.copy(status = "ERROR", errorMessage = error) }
+            refreshNotification()
         }
     }
 
@@ -181,9 +227,12 @@ class WebRtcForegroundService : Service() {
     }
 
     private fun refreshNotification() {
-        val snap = _session.value
+        // Nothing to show once stopCast() has cleared the snapshot; posting
+        // now would leave an orphaned "ongoing" notification behind after
+        // the service has left the foreground.
+        val snap = _session.value ?: return
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        val name = snap?.device?.name ?: "WebRTC"
+        val name = snap.device.name
         nm.notify(NOTIFICATION_ID, buildNotification(name))
     }
 
@@ -252,8 +301,7 @@ class WebRtcForegroundService : Service() {
         // "CONNECTING" | "LAUNCHING" | "SIGNALING" | "CASTING" | "ERROR"
         val status: String,
         val errorMessage: String? = null,
-        val volume: io.github.ddagunts.screencast.cast.CastVolume =
-            io.github.ddagunts.screencast.cast.CastVolume(),
+        val volume: CastVolume = CastVolume(),
     )
 
     companion object {

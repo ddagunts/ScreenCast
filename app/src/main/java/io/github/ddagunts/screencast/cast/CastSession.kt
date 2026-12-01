@@ -3,6 +3,7 @@ package io.github.ddagunts.screencast.cast
 import io.github.ddagunts.screencast.util.logE
 import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,9 +58,11 @@ class CastSession(val device: CastDevice) {
 
     private var scope: CoroutineScope? = null
     private var readerJob: Job? = null
-    private var transportId: String? = null
-    private var sessionId: String? = null
-    private var mediaSessionId: Int? = null
+    // Written by handleIncoming on the IO reader thread, read by callers on
+    // other threads.
+    @Volatile private var transportId: String? = null
+    @Volatile private var sessionId: String? = null
+    @Volatile private var mediaSessionId: Int? = null
 
     // Timestamp of the most recent receiver-originated traffic on the
     // heartbeat namespace. Seeded at connect time; updated on every PONG
@@ -78,6 +81,8 @@ class CastSession(val device: CastDevice) {
             readerJob = channel.connect { e ->
                 _state.value = CastState.Error(e?.message ?: "disconnected")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             logE("connect failed", e)
             _state.value = CastState.Error(e.message ?: "connect failed")
@@ -174,7 +179,10 @@ class CastSession(val device: CastDevice) {
         readerJob?.cancel()
         channel.close()
         scope?.cancel()
-        _state.value = CastState.Idle
+        // Keep an Error (heartbeat timeout, LOAD_FAILED, …) visible: close()
+        // runs right after those are reported, and overwriting them with Idle
+        // meant the user never saw why the session ended.
+        if (_state.value !is CastState.Error) _state.value = CastState.Idle
     }
 
     private suspend fun heartbeatLoop() {

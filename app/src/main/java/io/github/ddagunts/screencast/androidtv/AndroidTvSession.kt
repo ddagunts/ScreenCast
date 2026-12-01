@@ -473,7 +473,8 @@ class AndroidTvSession(
         if (_imePrompt.value == null) return logW("sendImeText: no active IME prompt")
         val prev = prevTvText
         if (newText == prev) return
-        logI("sendImeText: \"$newText\" prevLen=${prev.length} imeCtr=$imeCounter fieldCtr=$fieldCounter")
+        // Length only — the text may be a password.
+        logD("sendImeText: len=${newText.length} prevLen=${prev.length} imeCtr=$imeCounter fieldCtr=$fieldCounter")
         ch.send(RemoteMessage.ImeBatchEdit(
             imeCounter = imeCounter,
             fieldCounter = fieldCounter,

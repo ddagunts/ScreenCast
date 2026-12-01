@@ -1,5 +1,6 @@
 package io.github.ddagunts.screencast.androidtv
 
+import io.github.ddagunts.screencast.util.logD
 import io.github.ddagunts.screencast.util.logE
 import io.github.ddagunts.screencast.util.logI
 import io.github.ddagunts.screencast.util.logW
@@ -139,7 +140,7 @@ class AndroidTvPairingChannel(
         }
         // Schema-less dump first — if our OuterMessage decoder is wrong,
         // this still shows ground truth.
-        logI("<< structure:\n${AndroidTvProtoDump.dump(frame)}")
+        logD("<< structure:\n${AndroidTvProtoDump.dump(frame)}")
         val msg = OuterMessage.decode(frame)
         logI("<< decoded: protocolVersion=${msg.protocolVersion} status=${msg.status}(${msg.status.wire}) type=${msg.type}(${msg.type.wire}) effectiveType=${msg.effectiveType}")
         logI("<< inner: pairingRequestAck=${msg.pairingRequestAck} options=${msg.options} configurationAck=${msg.configurationAck != null} secretAck=${msg.secretAck?.let { "(${it.secret.size}B)" }}")
@@ -159,7 +160,7 @@ class AndroidTvPairingChannel(
     private fun sendOuter(socket: SSLSocket, msg: OuterMessage) {
         val bytes = msg.encode()
         logI("--- SEND ${msg.type} (${bytes.size}B) ---")
-        logI(">> structure:\n${AndroidTvProtoDump.dump(bytes)}")
+        logD(">> structure:\n${AndroidTvProtoDump.dump(bytes)}")
         try {
             AndroidTvFraming.writeFrame(socket.outputStream, bytes)
         } catch (e: IOException) {

@@ -47,7 +47,9 @@ fun LogPanelScreen() {
     val df = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
     val ctx = LocalContext.current
 
-    LaunchedEffect(entries.size) {
+    // Keyed on the newest entry rather than the count: the list is capped
+    // at 1000, after which the count stops changing and auto-scroll stalled.
+    LaunchedEffect(entries.lastOrNull()) {
         if (entries.isNotEmpty()) listState.scrollToItem(entries.lastIndex)
     }
 

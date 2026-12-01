@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // Single-class façade the UI / VM consumes for one Android TV device.
 //
@@ -57,7 +58,9 @@ class AndroidTvRemote(
     // typed by the user (or null to cancel). Persists the server cert
     // SHA-256 on success — a subsequent connect() will use it as the pin.
     suspend fun pair(onCodePrompt: suspend () -> String?): Result<Unit> {
-        val material = certStore.getOrCreateClient()
+        // First use generates an RSA key pair and writes an EncryptedFile
+        // (Keystore round-trips) — keep it off the caller's (main) thread.
+        val material = withContext(Dispatchers.IO) { certStore.getOrCreateClient() }
         val channel = AndroidTvPairingChannel(
             host = device.host,
             pairingPort = device.pairingPort,
@@ -78,13 +81,13 @@ class AndroidTvRemote(
 
     suspend fun connect() {
         logI("AndroidTvRemote.connect() entry for ${device.host}")
-        val pin = certStore.getServerPin(device.host)
+        val pin = withContext(Dispatchers.IO) { certStore.getServerPin(device.host) }
             ?: return run {
                 logW("connect() called on unpaired device ${device.host}")
                 _state.value = AndroidTvState.Error("Not paired")
             }
         logI("AndroidTvRemote.connect(): pin found, building session")
-        val material = certStore.getOrCreateClient()
+        val material = withContext(Dispatchers.IO) { certStore.getOrCreateClient() }
         val s = session ?: AndroidTvSession(device, material, pin).also { newSession ->
             session = newSession
             // Pipe session flows into our stable _state / _volume flows.

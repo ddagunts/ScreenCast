@@ -63,9 +63,9 @@ import kotlinx.coroutines.delay
 //     usage pattern.
 //   * Explicit Backspace button as a fallback for IMEs that swallow the
 //     hardware/soft backspace at end-of-buffer (some carrier IMEs do).
-//     Wired through sendImeBackspace which emits an empty-value span
-//     replacement of the trailing char — same wire mechanism as the
-//     debounced text path, so the diff base stays consistent.
+//     It shortens the local buffer, and the debounced text path then sends
+//     the shortened full buffer — same wire mechanism, so the diff base
+//     stays consistent. (sendImeBackspace itself is a no-op hook.)
 //   * Enter button + IME_ACTION_DONE both send KEYCODE_ENTER (via the
 //     plain key-inject path) so search fields commit the query.
 //   * Close = dismiss locally. There's no protocol message to tell the
@@ -142,9 +142,8 @@ fun AndroidTvImeSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilledTonalButton(onClick = {
-                    // Optimistically drop the trailing char on our side
-                    // so the TextField shows the deletion immediately;
-                    // the session will emit the matching KEYCODE_DEL.
+                    // Drop the trailing char locally; the debounced
+                    // LaunchedEffect above sends the shortened buffer.
                     val text = tfv.text
                     if (text.isNotEmpty()) {
                         val dropped = text.dropLast(1)

@@ -25,7 +25,18 @@ import kotlinx.coroutines.launch
 
 class AndroidTvViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val discovery = AndroidTvDiscovery(app).also { it.start() }
+    private val discovery = AndroidTvDiscovery(app)
+
+    // mDNS browsing runs only while the UI is visible (MainActivity drives
+    // this from onStart/onStop); scanning in the background just costs
+    // battery and multicast traffic.
+    private var discovering = false
+
+    fun setDiscoveryActive(active: Boolean) {
+        if (active == discovering) return
+        discovering = active
+        if (active) discovery.start() else discovery.stop()
+    }
 
     // Manual IPs entered by the user — show up in the picker exactly like
     // mDNS-discovered devices. The pair/connect flow doesn't care where the
@@ -264,7 +275,7 @@ class AndroidTvViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     override fun onCleared() {
-        discovery.stop()
+        setDiscoveryActive(false)
         remotes.values.forEach { runCatching { it.disconnect() } }
         remotes.clear()
         super.onCleared()

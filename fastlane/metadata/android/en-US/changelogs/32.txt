@@ -1,0 +1,6 @@
+• Fix: WebRTC no longer gets stuck after the TV ends the session
+• Fix: HLS memory growth and a possible crash on stop
+• Fix: faster failure on unreachable devices; errors stay visible
+• Fix: TV keyboard text is no longer logged
+• Fix: status-bar icons in light mode; discovery on multi-device networks
+• Discovery pauses in background; dependency + toolchain updates

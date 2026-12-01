@@ -5,9 +5,12 @@
   The only network traffic this app initiates is:
     1. mDNS discovery on the local Wi-Fi (NsdManager / UDP multicast).
     2. TLS to the chosen Chromecast on port 8009. See cast/CastChannel.kt —
-       that socket is built from its own SSLContext with a TOFU fingerprint
-       pin store, so it is authenticated independently of the trust anchors
-       declared here.
+       that socket is built from its own SSLContext with a trust-all
+       manager (Chromecast device certs are self-signed and rotate), so the
+       connection is encrypted but the Chromecast is NOT authenticated. The
+       trust anchors declared here do not apply to it.
+    3. mTLS to Android TVs on ports 6466/6467 (androidtv/), also from a
+       dedicated SSLContext, with the server cert pinned at pairing time.
   Additionally, the app runs a *server* socket (media/HttpStreamServer.kt)
   that the Chromecast fetches the HLS stream from; NSC does not govern
   inbound traffic.

@@ -4,6 +4,52 @@ All notable changes to ScreenCast are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0]
+
+### Fixed
+- WebRTC: when the receiver ended the session (app closed on the TV, BYE,
+  heartbeat timeout) the UI returned to the picker but the service stayed
+  in the foreground holding the screen wake lock and silently ignored new
+  casts. The service now stops; on failure it releases capture, wake lock
+  and network binding immediately and keeps the error card until Stop.
+- WebRTC: tapping Stop while connecting no longer leaves a "Job was
+  cancelled" error card or an orphaned notification.
+- HLS: with RECORD_AUDIO denied (or API < 29) the silence fallback ran
+  unpaced, growing the segmenter's audio backlog without bound. Silence is
+  now paced to real time and the backlog is capped.
+- HLS: possible crash on stop — the audio codec was released while its
+  worker thread was still using it.
+- HLS: short AudioRecord reads could be overwritten by the next read.
+- HLS: data races in the cast service's session bookkeeping (state is now
+  main-thread confined; device-list updates are atomic).
+- Chromecast connects now time out after 8 s (handshake 10 s) instead of
+  hanging for minutes on an unreachable manual IP.
+- Heartbeat-timeout and other session errors are no longer overwritten by
+  "Idle", and our own socket close no longer reports a spurious error.
+- Android TV keyboard: typed text (possibly passwords) is no longer written
+  to logcat or the in-app log panel; protocol frame dumps are debug-level
+  and IME frames are summarised instead of dumped.
+- Main-thread stalls: ATV cert-store access / first-run key generation and
+  HLS pipeline teardown (up to ~2.5 s) now run off the main thread.
+- Status-bar icons could be invisible in light mode on Android 15+; the app
+  now uses `enableEdgeToEdge()`.
+- mDNS: Android 14+ resolve callbacks leaked; on Android 8–13 concurrent
+  resolves failed, so networks with several devices showed only some.
+- Log panel stopped auto-scrolling after 1000 entries.
+- Paired-TV rows are now accessible to TalkBack.
+- Fixed a crash when the WebRTC service was started without an App ID.
+
+### Changed
+- Device discovery runs only while the app is visible, and the HLS and
+  WebRTC screens share one Chromecast scan.
+- AGP 9.2.1 → 9.5.3, Kotlin 2.4.0 → 2.4.21, Gradle 9.6.0 → 9.9.3,
+  Compose BOM 2026.06 → 2026.11.01 (compileSdk 37.2), Lifecycle 2.11.1,
+  Ktor 3.6.2, WebRTC SDK 125 → 150.7871.09, security-crypto 1.1.0,
+  Robolectric 4.18.1 (unit tests run on JDK 25), androidx.test core 1.7.0,
+  org.json 20260814. Removed the unused DataStore dependency.
+- CI: GitHub Actions bumped to current majors.
+
+
 ## [0.14.1]
 
 ### Changed
@@ -461,6 +507,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     pin store), mDNS discovery over UDP multicast, and the inbound
     Ktor HLS server (NSC does not govern `ServerSocket`s).
 
+[0.15.0]: https://github.com/ddagunts/ScreenCast/compare/v0.14.1...v0.15.0
 [0.14.1]: https://github.com/ddagunts/ScreenCast/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/ddagunts/ScreenCast/compare/v0.13.1...v0.14.0
 [0.11.0]: https://github.com/ddagunts/ScreenCast/compare/v0.10.2...v0.11.0
